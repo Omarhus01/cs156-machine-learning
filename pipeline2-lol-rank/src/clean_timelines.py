@@ -44,8 +44,8 @@ def main():
     # 2. add champion type, one yes/no column per type
     types = champion_types()
     types.to_csv(DATA / "champion_types.csv", index=False)
-    t = t.merge(types, on="championName", how="left")
-    t["championType"] = t["championType"].fillna("Unknown")
+    lookup = dict(zip(types["championName"].str.lower(), types["championType"]))
+    t["championType"] = t["championName"].str.lower().map(lookup).fillna("Unknown")  # ignore upper/lower case
     t = pd.concat([t, pd.get_dummies(t["championType"], prefix="type", dtype="int8")], axis=1)
 
     # 3. flip red side positions so 'my base' is always bottom left

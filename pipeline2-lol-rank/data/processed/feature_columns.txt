@@ -54,4 +54,3 @@ type_Mage
 type_Marksman
 type_Support
 type_Tank
-type_Unknown
