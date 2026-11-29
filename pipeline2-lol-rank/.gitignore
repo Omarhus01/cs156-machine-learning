@@ -1,2 +1,6 @@
 
 data/processed/frames224/
+
+data/processed/features_*.npy
+
+data/processed/features_*.npy
