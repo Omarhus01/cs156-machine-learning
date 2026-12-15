@@ -1,8 +1,14 @@
 """Parse raw match timelines into one row per game per minute (minutes 0 to 15)."""
 import gzip
 import json
+import numpy as np
+import pandas as pd
 from collections import Counter
 from pathlib import Path
+
+from sklearn.model_selection import train_test_split
+
+
 
 LAST_MINUTE = 15
 
@@ -20,7 +26,12 @@ TOWERS = {
 
 
 def tower_name(e):
-    return TOWERS[(e["position"]["x"], e["position"]["y"])]
+    """Nearest tower to the event's position; must be within 300 units and on the event's team."""
+    x, y = e["position"]["x"], e["position"]["y"]
+    (tx, ty), name = min(TOWERS.items(), key=lambda it: (it[0][0] - x) ** 2 + (it[0][1] - y) ** 2)
+    if (tx - x) ** 2 + (ty - y) ** 2 > 300 ** 2 or not name.startswith(f"t{e['teamId']}_"):
+        raise KeyError(f"no tower near {(x, y)} for team {e['teamId']}")
+    return name
 
 
 def _count(e, c):
@@ -88,3 +99,62 @@ def parse_game(path):
         row.update(counts)
         rows.append(row)
     return rows
+
+def build_table(files, out_dir, chunk=2000):
+    """Parse all games in parts of `chunk` files; each part saved as its own parquet."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    skipped = 0
+    for start in range(0, len(files), chunk):
+        part = out_dir / f"minutes_part_{start // chunk:02d}.parquet"
+        if part.exists():
+            continue
+        games = []
+        for path in files[start:start + chunk]:
+            rows = parse_game(path)
+            if rows is None:
+                skipped += 1
+                continue
+            games.append(pd.DataFrame(rows))
+        df = pd.concat(games, ignore_index=True)
+        num = df.select_dtypes("number").columns
+        df[num] = df[num].astype("float32")
+        df.to_parquet(part)
+        print(f"{part.name}: {df['match_id'].nunique()} games")
+    return skipped
+
+
+TIERS = ["IRON", "BRONZE", "SILVER", "GOLD", "PLATINUM", "EMERALD",
+         "DIAMOND", "MASTER", "GRANDMASTER", "CHALLENGER"]
+OUTER = [f"t{team}_{lane}_OUTER" for team in (100, 200) for lane in ("TOP", "MID", "BOT")]
+
+
+def build_games(full, games_clean_csv, replays_csv, seed=156):
+    """One row per game: 6 outer-tower targets at minute 15, source, tier, rank group, split."""
+    at15 = full[full["minute"] == 15].set_index("match_id")
+    games = at15[[f"{t}_down" for t in OUTER]].astype("int8")
+    games.columns = [c.replace("_down", "_down15") for c in games.columns]
+    games["winner"] = at15["winner"]
+
+    ladder = pd.read_csv(games_clean_csv, usecols=["match.matchId", "ladder.tier"])
+    ladder_tier = ladder["ladder.tier"].map(TIERS.index).groupby(ladder["match.matchId"]).mean().round()
+
+    replays = pd.read_csv(replays_csv)
+    replays.index = replays["file"].str.replace(".rofl", "", regex=False).str.replace("-", "_")
+    replay_tier = replays["rank"].map(TIERS.index)
+
+    games["source"] = np.where(games.index.isin(ladder_tier.index), "ladder",
+                      np.where(games.index.isin(replay_tier.index), "replay", "unknown"))
+    games["tier_index"] = ladder_tier.reindex(games.index).fillna(replay_tier.reindex(games.index))
+    games["rank_group"] = pd.cut(games["tier_index"], [-1, 2, 5, 9], labels=["low", "mid", "high"])
+
+    lad = games[games["source"] == "ladder"]
+    ids = lad.index.to_numpy(dtype=object)
+    groups = lad["rank_group"].astype(str).to_numpy(dtype=object)
+    train, rest, _, g_rest = train_test_split(ids, groups, test_size=0.30, random_state=seed, stratify=groups)
+    val, test = train_test_split(rest, test_size=0.50, random_state=seed, stratify=g_rest)
+    games["split"] = "showcase"
+    games.loc[train, "split"] = "train"
+    games.loc[val, "split"] = "val"
+    games.loc[test, "split"] = "test"
+    return games.reset_index()
