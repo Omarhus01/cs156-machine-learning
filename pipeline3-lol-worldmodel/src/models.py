@@ -1,12 +1,12 @@
-"""Models and the training loop for the direct models."""
+"""Models and training loops: direct models, linear world model, tower hazard, Transformer world model."""
 import copy
-import data 
 
 import numpy as np
 import pandas as pd
 import torch
 from torch import nn
 
+import data
 
 
 class LSTMDirect(nn.Module):
@@ -20,6 +20,7 @@ class LSTMDirect(nn.Module):
     def forward(self, x):
         _, (h, _) = self.lstm(x)
         return self.head(h[-1])
+
 
 class MinuteEncoder(nn.Module):
     """One token per minute + minute embedding, causal Transformer: minute t sees only minutes 0..t."""
@@ -49,6 +50,7 @@ class TransformerDirect(nn.Module):
     def forward(self, x):
         return self.head(self.encoder(x)[:, -1])
 
+
 class LinearWorldModel:
     """VAR(p) for the continuous part of the state, fit by ridge least squares on scaled states."""
 
@@ -74,6 +76,7 @@ class LinearWorldModel:
         """Mean of the continuous features at minute t+1, given minutes up to t."""
         return self._rows(S, t) @ self.W
 
+
 def fit_logistic(X, y, l2=1.0, steps=200):
     """Logistic regression by L-BFGS; same objective as scikit-learn's LogisticRegression with C = 1 / l2."""
     X = torch.tensor(X, dtype=torch.float64)
@@ -96,6 +99,7 @@ def fit_logistic(X, y, l2=1.0, steps=200):
 def logistic_proba(X, wb):
     w, b = wb
     return 1 / (1 + np.exp(-(X @ w + b)))
+
 
 class TowerHazard:
     """One logistic regression per tower: chance it falls in the next minute, given it is standing,
@@ -147,6 +151,144 @@ class VARWorld:
         mu = self.var.predict_next(S, t)
         sigma = np.broadcast_to(self.var.sigma, mu.shape)
         return mu, sigma, self.haz.predict(S[:, t], R[:, t])
+
+
+class Groups:
+    """Which features use which output distribution in the world model."""
+
+    def __init__(self, features):
+        def idx(cond):
+            return np.array([i for i, f in enumerate(features) if cond(f)], dtype=int)
+
+        self.gain = idx(lambda f: f.endswith(("_totalGold", "_xp", "_minionsKilled", "_jungleMinionsKilled")))
+        self.count = idx(lambda f: f.endswith(("_level", "_kills", "_deaths", "_assists", "_DRAGON", "_HORDE", "_plates")))
+        self.pos = idx(lambda f: "position" in f)
+        self.fall = np.array([features.index(f"{t}_down") for t in data.FALLABLE], dtype=int)
+        self.prereq = np.array([features.index(f"{data.prerequisite(t)}_down") if data.prerequisite(t) else -1
+                                for t in data.FALLABLE], dtype=int)
+
+
+def world_targets(R, S, g):
+    """Targets for predicting minute t+1 from minutes 0..t, t = 0..14.
+    R raw and S scaled states (games, 16, features) -> arrays of shape (games, 15, ...)."""
+    now, nxt = R[:, :-1], R[:, 1:]
+    gain = np.log1p(np.clip(nxt[..., g.gain] - now[..., g.gain], 0, None))
+    count = np.clip(nxt[..., g.count] - now[..., g.count], 0, None)
+    pos = S[:, 1:, g.pos]
+    pre_down = np.where(g.prereq >= 0, now[..., g.prereq], 1)
+    can_fall = (now[..., g.fall] == 0) & (pre_down == 1)
+    fell = nxt[..., g.fall] - now[..., g.fall]
+    out = dict(gain=gain, count=count, pos=pos, fell=fell, can_fall=can_fall)
+    return {k: v.astype("float32") for k, v in out.items()}
+
+
+class WorldTransformer(nn.Module):
+    """MinuteEncoder over minutes 0..t; the minute-t token -> the distribution of minute t+1."""
+
+    def __init__(self, n_features, g, d=64):
+        super().__init__()
+        self.encoder = MinuteEncoder(n_features, d=d)
+        self.gain = nn.Linear(d, 2 * len(g.gain))   # mean and log variance of log(1 + gain)
+        self.count = nn.Linear(d, len(g.count))     # log rate of a Poisson count
+        self.pos = nn.Linear(d, 2 * len(g.pos))     # mean and log variance of the scaled position
+        self.fall = nn.Linear(d, len(g.fall))       # logit of a tower falling this minute
+
+    def forward(self, x):
+        h = self.encoder(x)
+        gm, gv = self.gain(h).chunk(2, dim=-1)
+        pm, pv = self.pos(h).chunk(2, dim=-1)
+        return dict(gain_mu=gm, gain_logvar=gv.clamp(-6, 6), count_lograte=self.count(h),
+                    pos_mu=pm, pos_logvar=pv.clamp(-6, 6), fall_logit=self.fall(h))
+
+    def loss(self, x, y):
+        """Sum of the four negative log-likelihoods, each averaged over its entries."""
+        o = self(x)
+
+        def gauss_nll(mu, logvar, target):
+            return 0.5 * (logvar + (target - mu) ** 2 / logvar.exp()).mean()
+
+        l_gain = gauss_nll(o["gain_mu"], o["gain_logvar"], y["gain"])
+        l_count = nn.functional.poisson_nll_loss(o["count_lograte"], y["count"], log_input=True)
+        l_pos = gauss_nll(o["pos_mu"], o["pos_logvar"], y["pos"])
+        bce = nn.functional.binary_cross_entropy_with_logits(o["fall_logit"], y["fell"], reduction="none")
+        l_fall = (bce * y["can_fall"]).sum() / y["can_fall"].sum().clamp(min=1)
+        parts = dict(gain=l_gain.item(), count=l_count.item(), pos=l_pos.item(), fall=l_fall.item())
+        return l_gain + l_count + l_pos + l_fall, parts
+
+
+def train_world(model, train, val, epochs=40, lr=1e-3, batch=128, patience=4, seed=156):
+    """train/val: (x, y), x = scaled minutes 0..14 (games, 15, features), y = world_targets(...).
+    Early stopping on validation loss; keeps the best weights."""
+    torch.manual_seed(seed)
+    gen = torch.Generator().manual_seed(seed)
+
+    def to_t(a):
+        return torch.tensor(a, dtype=torch.float32)
+
+    xtr, ytr = to_t(train[0]), {k: to_t(v) for k, v in train[1].items()}
+    xva, yva = to_t(val[0]), {k: to_t(v) for k, v in val[1].items()}
+    opt = torch.optim.AdamW(model.parameters(), lr=lr)
+
+    best, best_state, wait, history = np.inf, None, 0, []
+    for epoch in range(1, epochs + 1):
+        model.train()
+        order = torch.randperm(len(xtr), generator=gen)
+        for i in range(0, len(xtr), batch):
+            idx = order[i:i + batch]
+            opt.zero_grad()
+            loss, _ = model.loss(xtr[idx], {k: v[idx] for k, v in ytr.items()})
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+
+        model.eval()
+        with torch.no_grad():
+            val_loss, parts = model.loss(xva, yva)
+        row = dict(epoch=epoch, val_loss=val_loss.item(), **{f"val_{k}": v for k, v in parts.items()})
+        history.append(row)
+        print({k: round(v, 4) for k, v in row.items()})
+        if val_loss.item() < best - 1e-4:
+            best, best_state, wait = val_loss.item(), copy.deepcopy(model.state_dict()), 0
+        else:
+            wait += 1
+            if wait >= patience:
+                break
+
+    model.load_state_dict(best_state)
+    return pd.DataFrame(history)
+
+
+class TransformerWorld:
+    """Rollout wrapper: draws the next minute from the Transformer world model's distributions."""
+
+    def __init__(self, model, g, mean, std, cont):
+        self.model, self.g, self.mean, self.std = model, g, mean, std
+        where = {f: i for i, f in enumerate(cont)}  # position of each feature inside the continuous block
+        self.gain_c = np.array([where[i] for i in g.gain])
+        self.count_c = np.array([where[i] for i in g.count])
+        self.pos_c = np.array([where[i] for i in g.pos])
+        self.n_cont = len(cont)
+
+    def sample(self, S, R, t, rng):
+        self.model.eval()
+        with torch.no_grad():
+            o = self.model(torch.tensor(S[:, :t + 1], dtype=torch.float32))
+        o = {k: v[:, -1].double().numpy() for k, v in o.items()}  # the minute-t token
+        now = R[:, t]
+        out = np.empty((len(S), self.n_cont))
+
+        noise = rng.standard_normal(o["gain_mu"].shape)
+        gain = np.expm1(o["gain_mu"] + np.exp(0.5 * o["gain_logvar"]) * noise)
+        out[:, self.gain_c] = now[:, self.g.gain] + np.clip(gain, 0, None)
+
+        out[:, self.count_c] = now[:, self.g.count] + rng.poisson(np.exp(o["count_lograte"]))
+
+        noise = rng.standard_normal(o["pos_mu"].shape)
+        pos = o["pos_mu"] + np.exp(0.5 * o["pos_logvar"]) * noise
+        out[:, self.pos_c] = pos * self.std[self.g.pos] + self.mean[self.g.pos]
+
+        haz = 1 / (1 + np.exp(-o["fall_logit"]))
+        return out, haz
     
 
 def train_direct(model, train, val, epochs=60, lr=1e-3, batch=256, patience=5, seed=156):

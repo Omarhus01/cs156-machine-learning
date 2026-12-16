@@ -36,11 +36,14 @@ def rollout(world, R0, mean, std, rules, start=5, end=15, n_futures=100, seed=15
     for g0 in range(0, len(R0), chunk):
         R = np.repeat(R0[g0:g0 + chunk, :start + 1], n_futures, axis=0).astype("float64")
         for t in range(start, end):
-            mu, sigma, haz = world.step((R - mean) / std, R, t)
             now = R[:, t]
             nxt = now.copy()
-            sample = mu + sigma * rng.standard_normal(mu.shape)
-            nxt[:, rules.cont] = sample * std[rules.cont] + mean[rules.cont]
+            if hasattr(world, "sample"):
+                nxt[:, rules.cont], haz = world.sample((R - mean) / std, R, t, rng)
+            else:
+                mu, sigma, haz = world.step((R - mean) / std, R, t)
+                sample = mu + sigma * rng.standard_normal(mu.shape)
+                nxt[:, rules.cont] = sample * std[rules.cont] + mean[rules.cont]
             nxt[:, rules.cumulative] = np.maximum(nxt[:, rules.cumulative], now[:, rules.cumulative])
             nxt[:, rules.plates] = np.clip(nxt[:, rules.plates], 0, 5)
             nxt[:, rules.level] = np.clip(nxt[:, rules.level], 1, 18)
