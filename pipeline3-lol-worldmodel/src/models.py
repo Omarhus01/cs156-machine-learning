@@ -137,6 +137,18 @@ class TowerHazard:
         return out
 
 
+class VARWorld:
+    """VAR for the continuous features + tower hazard: the step() a rollout needs."""
+
+    def __init__(self, var, haz):
+        self.var, self.haz = var, haz
+
+    def step(self, S, R, t):
+        mu = self.var.predict_next(S, t)
+        sigma = np.broadcast_to(self.var.sigma, mu.shape)
+        return mu, sigma, self.haz.predict(S[:, t], R[:, t])
+    
+
 def train_direct(model, train, val, epochs=60, lr=1e-3, batch=256, patience=5, seed=156):
     """Mini-batch training with early stopping on validation loss; keeps the best weights."""
     torch.manual_seed(seed)
