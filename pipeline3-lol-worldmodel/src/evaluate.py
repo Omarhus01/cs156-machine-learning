@@ -43,3 +43,37 @@ def compare(boot, a, b):
     better = pd.concat([d[["AUC"]] > 0, d[["Brier", "log loss", "count error"]] < 0], axis=1).mean()
     return pd.DataFrame({"gap": d.mean(), "low": d.quantile(0.025), "high": d.quantile(0.975),
                          "share a better": better})
+
+
+def _logit(p):
+    p = np.clip(p, EPS, 1 - EPS)
+    return np.log(p / (1 - p))
+
+
+def apply_temperature(p, T):
+    """Divide the log-odds by T: T > 1 pulls chances toward 50%, T < 1 pushes them away. Order is kept."""
+    return 1 / (1 + np.exp(-_logit(p) / T))
+
+
+def fit_temperature(y, p, grid=np.arange(0.5, 2.001, 0.01)):
+    """The T in grid with the lowest log loss on (y, p): one number per model, fit on validation games."""
+    def log_loss(q):
+        q = np.clip(q, EPS, 1 - EPS)
+        return -np.mean(y * np.log(q) + (1 - y) * np.log(1 - q))
+    losses = [log_loss(apply_temperature(p, T)) for T in grid]
+    return float(grid[int(np.argmin(losses))])
+
+
+def reliability(y, p, n_bins=10):
+    """Pooled over towers: per bin of predicted chance, the mean prediction, the real share and the count."""
+    y, p = y.ravel(), p.ravel()
+    edges = np.linspace(0, 1, n_bins + 1)
+    b = np.clip(np.digitize(p, edges) - 1, 0, n_bins - 1)
+    df = pd.DataFrame({"bin": b, "p": p, "y": y})
+    return df.groupby("bin").agg(predicted=("p", "mean"), real=("y", "mean"), n=("y", "size"))
+
+
+def ece(y, p, n_bins=10):
+    """Expected calibration error: gap between predicted and real share per bin, weighted by bin size."""
+    r = reliability(y, p, n_bins)
+    return float((r["n"] / r["n"].sum() * (r["predicted"] - r["real"]).abs()).sum())
