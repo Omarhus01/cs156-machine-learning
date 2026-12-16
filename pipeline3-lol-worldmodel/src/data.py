@@ -175,3 +175,11 @@ def fit_scaler(X):
     mean, std = flat.mean(axis=0), flat.std(axis=0)
     std[std == 0] = 1.0
     return mean, std
+
+FALLABLE = [f"t{team}_{lane}_{kind}" for team in (100, 200)
+            for lane in ("TOP", "MID", "BOT") for kind in ("OUTER", "INNER")]
+
+
+def prerequisite(tower):
+    """The tower that must be down before this one can fall (None for an outer tower)."""
+    return tower.replace("_INNER", "_OUTER") if tower.endswith("_INNER") else None
