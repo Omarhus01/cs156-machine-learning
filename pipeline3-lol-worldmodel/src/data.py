@@ -158,3 +158,20 @@ def build_games(full, games_clean_csv, replays_csv, seed=156):
     games.loc[val, "split"] = "val"
     games.loc[test, "split"] = "test"
     return games.reset_index()
+
+def direct_inputs(minutes, games, features, last_minute=5):
+    """Minutes 0..last_minute of each game, in `games` order -> array (games, minutes, features)."""
+    m = minutes[minutes["minute"] <= last_minute].set_index(["match_id", "minute"])
+    idx = pd.MultiIndex.from_product([games["match_id"], range(last_minute + 1)], names=["match_id", "minute"])
+    m = m.reindex(idx)[features]
+    if m.isna().any().any():
+        raise ValueError("a game is missing a minute or a feature")
+    return m.to_numpy(dtype="float32").reshape(len(games), last_minute + 1, len(features))
+
+
+def fit_scaler(X):
+    """Mean and spread per feature, from training games only; a constant feature keeps spread 1."""
+    flat = X.reshape(-1, X.shape[-1])
+    mean, std = flat.mean(axis=0), flat.std(axis=0)
+    std[std == 0] = 1.0
+    return mean, std
