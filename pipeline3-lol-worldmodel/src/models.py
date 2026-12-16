@@ -289,7 +289,54 @@ class TransformerWorld:
 
         haz = 1 / (1 + np.exp(-o["fall_logit"]))
         return out, haz
-    
+
+
+def train_world_ss(model, R, S, y, g, mean, std, epochs=10, p_max=0.5, lr=5e-4, batch=128, seed=156):
+    """Scheduled sampling: fine-tune a trained world model with some input minutes replaced by its own draws.
+    The chance of replacing a minute rises linearly to p_max over the epochs. Tower states stay real."""
+    torch.manual_seed(seed)
+    gen = torch.Generator().manual_seed(seed)
+
+    def to_t(a):
+        return torch.tensor(a, dtype=torch.float32)
+
+    r_all, x_all = to_t(R[:, :15]), to_t(S[:, :15])
+    y_all = {k: to_t(v) for k, v in y.items()}
+    gi, ci, pi = (torch.as_tensor(a) for a in (g.gain, g.count, g.pos))
+    m, s = to_t(mean), to_t(std)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr)
+
+    history = []
+    for epoch in range(1, epochs + 1):
+        p = p_max * epoch / epochs
+        model.train()
+        total, n = 0.0, 0
+        order = torch.randperm(len(x_all), generator=gen)
+        for i in range(0, len(x_all), batch):
+            idx = order[i:i + batch]
+            x, r = x_all[idx], r_all[idx]
+            with torch.no_grad():
+                o = model(x)  # output at minute t -> distribution of minute t+1
+                gain = r[..., gi] + torch.expm1(o["gain_mu"] + (0.5 * o["gain_logvar"]).exp()
+                                                * torch.randn(o["gain_mu"].shape, generator=gen)).clamp(min=0)
+                count = r[..., ci] + torch.poisson(o["count_lograte"].exp(), generator=gen)
+                pos = o["pos_mu"] + (0.5 * o["pos_logvar"]).exp() * torch.randn(o["pos_mu"].shape, generator=gen)
+                drawn = x[:, 1:].clone()  # minutes 1..14; tower states stay real
+                drawn[..., gi] = ((gain - m[gi]) / s[gi])[:, :-1]
+                drawn[..., ci] = ((count - m[ci]) / s[ci])[:, :-1]
+                drawn[..., pi] = pos[:, :-1]
+                swap = torch.rand(x.shape[0], x.shape[1] - 1, 1, generator=gen) < p
+                x_mix = x.clone()
+                x_mix[:, 1:] = torch.where(swap, drawn, x[:, 1:])
+            opt.zero_grad()
+            loss, _ = model.loss(x_mix, {k: v[idx] for k, v in y_all.items()})
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            total, n = total + loss.item() * len(idx), n + len(idx)
+        history.append(dict(epoch=epoch, p=round(p, 2), train_loss=total / n))
+        print(history[-1])
+    return pd.DataFrame(history)
 
 def train_direct(model, train, val, epochs=60, lr=1e-3, batch=256, patience=5, seed=156):
     """Mini-batch training with early stopping on validation loss; keeps the best weights."""
