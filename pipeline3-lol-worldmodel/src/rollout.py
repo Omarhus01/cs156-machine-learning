@@ -27,7 +27,7 @@ class Rules:
         self.outer = _idx([features.index(f"{t}_down") for t in data.OUTER])
 
 
-def rollout(world, R0, mean, std, rules, start=5, end=15, n_futures=100, seed=156, chunk=50, keep=False):
+def rollout(world, R0, mean, std, rules, start=5, end=15, n_futures=100, seed=156, chunk=50, keep=False, ctx=None):
     """R0: raw states of real games (games, minutes, features); only minutes 0..start are used.
     Returns the share of futures with each outer tower down at `end` (games, 6),
     plus every future's raw states if keep=True."""
@@ -35,11 +35,12 @@ def rollout(world, R0, mean, std, rules, start=5, end=15, n_futures=100, seed=15
     shares, kept = [], []
     for g0 in range(0, len(R0), chunk):
         R = np.repeat(R0[g0:g0 + chunk, :start + 1], n_futures, axis=0).astype("float64")
+        c = None if ctx is None else np.repeat(ctx[g0:g0 + chunk], n_futures)
         for t in range(start, end):
             now = R[:, t]
             nxt = now.copy()
             if hasattr(world, "sample"):
-                nxt[:, rules.cont], haz = world.sample((R - mean) / std, R, t, rng)
+                nxt[:, rules.cont], haz = world.sample((R - mean) / std, R, t, rng, c)
             else:
                 mu, sigma, haz = world.step((R - mean) / std, R, t)
                 sample = mu + sigma * rng.standard_normal(mu.shape)

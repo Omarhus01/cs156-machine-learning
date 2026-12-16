@@ -32,9 +32,11 @@ class MinuteEncoder(nn.Module):
         layer = nn.TransformerEncoderLayer(d, heads, dim_feedforward=2 * d, dropout=dropout, batch_first=True)
         self.encoder = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
 
-    def forward(self, x):
+    def forward(self, x, extra=None):
         T = x.shape[1]
         h = self.embed(x) + self.minute(torch.arange(T, device=x.device))
+        if extra is not None:
+            h = h + extra[:, None, :]  # the same vector added to every minute's token
         mask = nn.Transformer.generate_square_subsequent_mask(T, device=x.device)
         return self.encoder(h, mask=mask, is_causal=True)
 
@@ -185,24 +187,26 @@ def world_targets(R, S, g):
 class WorldTransformer(nn.Module):
     """MinuteEncoder over minutes 0..t; the minute-t token -> the distribution of minute t+1."""
 
-    def __init__(self, n_features, g, d=64):
+    def __init__(self, n_features, g, d=64, n_tiers=0):
         super().__init__()
         self.encoder = MinuteEncoder(n_features, d=d)
         self.gain = nn.Linear(d, 2 * len(g.gain))   # mean and log variance of log(1 + gain)
         self.count = nn.Linear(d, len(g.count))     # log rate of a Poisson count
         self.pos = nn.Linear(d, 2 * len(g.pos))     # mean and log variance of the scaled position
         self.fall = nn.Linear(d, len(g.fall))       # logit of a tower falling this minute
+        self.tier = nn.Embedding(n_tiers, d) if n_tiers else None  # rank input (0 = no rank)
 
-    def forward(self, x):
-        h = self.encoder(x)
+    def forward(self, x, tier=None):
+        extra = self.tier(tier) if self.tier is not None and tier is not None else None
+        h = self.encoder(x, extra)
         gm, gv = self.gain(h).chunk(2, dim=-1)
         pm, pv = self.pos(h).chunk(2, dim=-1)
         return dict(gain_mu=gm, gain_logvar=gv.clamp(-6, 6), count_lograte=self.count(h),
                     pos_mu=pm, pos_logvar=pv.clamp(-6, 6), fall_logit=self.fall(h))
 
-    def loss(self, x, y):
+    def loss(self, x, y, tier=None):
         """Sum of the four negative log-likelihoods, each averaged over its entries."""
-        o = self(x)
+        o = self(x, tier)
 
         def gauss_nll(mu, logvar, target):
             return 0.5 * (logvar + (target - mu) ** 2 / logvar.exp()).mean()
@@ -227,6 +231,8 @@ def train_world(model, train, val, epochs=40, lr=1e-3, batch=128, patience=4, se
 
     xtr, ytr = to_t(train[0]), {k: to_t(v) for k, v in train[1].items()}
     xva, yva = to_t(val[0]), {k: to_t(v) for k, v in val[1].items()}
+    tr_tier = torch.as_tensor(train[2]).long() if len(train) > 2 else None
+    va_tier = torch.as_tensor(val[2]).long() if len(val) > 2 else None
     opt = torch.optim.AdamW(model.parameters(), lr=lr)
 
     best, best_state, wait, history = np.inf, None, 0, []
@@ -236,14 +242,15 @@ def train_world(model, train, val, epochs=40, lr=1e-3, batch=128, patience=4, se
         for i in range(0, len(xtr), batch):
             idx = order[i:i + batch]
             opt.zero_grad()
-            loss, _ = model.loss(xtr[idx], {k: v[idx] for k, v in ytr.items()})
+            loss, _ = model.loss(xtr[idx], {k: v[idx] for k, v in ytr.items()},
+                                 None if tr_tier is None else tr_tier[idx])
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
 
         model.eval()
         with torch.no_grad():
-            val_loss, parts = model.loss(xva, yva)
+            val_loss, parts = model.loss(xva, yva, va_tier)
         row = dict(epoch=epoch, val_loss=val_loss.item(), **{f"val_{k}": v for k, v in parts.items()})
         history.append(row)
         print({k: round(v, 4) for k, v in row.items()})
@@ -269,10 +276,11 @@ class TransformerWorld:
         self.pos_c = np.array([where[i] for i in g.pos])
         self.n_cont = len(cont)
 
-    def sample(self, S, R, t, rng):
+    def sample(self, S, R, t, rng, ctx=None):
         self.model.eval()
+        tier = None if ctx is None else torch.as_tensor(ctx).long()
         with torch.no_grad():
-            o = self.model(torch.tensor(S[:, :t + 1], dtype=torch.float32))
+            o = self.model(torch.tensor(S[:, :t + 1], dtype=torch.float32), tier)
         o = {k: v[:, -1].double().numpy() for k, v in o.items()}  # the minute-t token
         now = R[:, t]
         out = np.empty((len(S), self.n_cont))
@@ -337,6 +345,7 @@ def train_world_ss(model, R, S, y, g, mean, std, epochs=10, p_max=0.5, lr=5e-4, 
         history.append(dict(epoch=epoch, p=round(p, 2), train_loss=total / n))
         print(history[-1])
     return pd.DataFrame(history)
+
 
 def train_direct(model, train, val, epochs=60, lr=1e-3, batch=256, patience=5, seed=156):
     """Mini-batch training with early stopping on validation loss; keeps the best weights."""
