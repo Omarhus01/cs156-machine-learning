@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import torch
 
 P3 = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(P3 / "src"))
@@ -27,3 +28,15 @@ def test_targets_never_negative():
     y = models.world_targets(R, R, g)
     assert (y["gain"] >= 0).all() and (y["count"] >= 0).all()
     assert y["gain"].shape == (3, 15, 40)
+
+def test_causal_mask_hides_the_future():
+    torch.manual_seed(0)
+    model = models.WorldTransformer(len(FEATURES), models.Groups(FEATURES)).eval()
+    x = torch.randn(2, 15, len(FEATURES))
+    changed = x.clone()
+    changed[:, 10] += 5.0  # change minute 10 only
+    with torch.no_grad():
+        before, after = model(x), model(changed)
+    for k in before:
+        assert torch.allclose(before[k][:, :10], after[k][:, :10], atol=1e-6)  # minutes 0..9 cannot see it
+        assert not torch.allclose(before[k][:, 10:], after[k][:, 10:])         # minute 10 on does
