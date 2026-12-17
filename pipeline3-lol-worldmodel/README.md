@@ -16,7 +16,7 @@ Test games (2,765, never used before the final scoring). Higher AUC is better; l
 | model | AUC | Brier | log loss | count error |
 |---|---|---|---|---|
 | Base rate | 0.500 | 0.177 | 0.538 | 0.840 |
-| LSTM direct | 0.735 | 0.152 | 0.472 | 0.768 |
+| LSTM direct | 0.736 | 0.152 | 0.472 | 0.768 |
 | Transformer direct | 0.735 | 0.152 | 0.472 | 0.766 |
 | Transformer direct + team swap | 0.740 | 0.151 | 0.468 | 0.762 |
 | VAR world model | 0.740 | 0.164 | 0.510 | 0.848 |
