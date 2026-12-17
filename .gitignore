@@ -221,3 +221,5 @@ __marimo__/
 pipeline3-lol-worldmodel/data/processed/minutes_*.parquet
 
 .pytest_cache/
+
+pipeline3-lol-worldmodel/data/processed/minutes_*.parquet

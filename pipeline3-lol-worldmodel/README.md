@@ -63,7 +63,7 @@ run_all.py           runs every notebook in order, then the tests
 
 ## Data
 
-The raw data is 19,194 match timelines (`.json.gz`) pulled from the Riot API for Assignment 2 by `pipeline2-lol-rank/src/pull_timelines.py`. Notebook 01 reads them from `pipeline2-lol-rank/data/raw/timelines/`. They are not in git (Riot data, about 19,000 files), and nothing in this pipeline calls the API. Without them, start from notebook 02 using the saved tables in `data/processed/`.
+The raw data is 19,194 match timelines (`.json.gz`) pulled from the Riot API for Assignment 2 by `pipeline2-lol-rank/src/pull_timelines.py`. Notebook 01 reads them from `pipeline2-lol-rank/data/raw/timelines/`. They are not in git (Riot data, about 19,000 files), and nothing in this pipeline calls the API. Without them, start from notebook 02 (`python run_all.py --from 02`): the minute table notebook 01 builds, `data/processed/minutes_features.parquet` (28 MB, the 150 chosen inputs), is in git. The full 587-column table it comes from is not.
 
 ## Setup
 
